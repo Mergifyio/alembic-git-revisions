@@ -1,18 +1,89 @@
 name: Release
+run-name: Release v${{ inputs.version }}
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release: the latest one plus one, such as 14"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
+  release:
+    timeout-minutes: 5
     runs-on: ubuntu-26.04
+    # Only main deploys to it: a branch's workflow cannot read the App's key.
+    environment: release-tag
+    steps:
+      - name: Mint the release App's token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Create the tag and the release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          latest=$(
+            gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v" \
+              --jq '.[].ref | ltrimstr("refs/tags/v") | select(test("^[0-9]+$"))' \
+              | sort -n | tail -n 1
+          )
+          status=$(gh api "repos/$GH_REPO/compare/v$latest...$GITHUB_SHA" --jq .status)
+          if [ "$VERSION" = "$latest" ]; then
+            if [ "$status" != ahead ] && [ "$status" != identical ]; then
+              echo "::error::v$latest is not in the history of $GITHUB_SHA ($status)"
+              exit 1
+            fi
+            echo "v$latest exists: publishing it, unless PyPI already has it"
+            exit 0
+          fi
+          # PyPI keeps a mistyped version for good, and installs the highest.
+          next=$((latest + 1))
+          if [ "$VERSION" != "$next" ]; then
+            echo "::error::The latest version is $latest: the next one is $next"
+            exit 1
+          fi
+          # A re-run keeps its commit, which a later run may have released.
+          if [ "$status" = behind ] || [ "$status" = identical ]; then
+            echo "::error::$GITHUB_SHA has nothing to release since v$latest ($status)"
+            exit 1
+          fi
+          if ! gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes; then
+            # GitHub's 403 does not name the reason: the App may not write workflows.
+            echo "::error::Not released. On \"Resource not accessible by integration\", a workflow file changed on main since this run started: start a new run, not a re-run"
+            exit 1
+          fi
+
+  publish:
+    needs: release
+    timeout-minutes: 10
+    runs-on: ubuntu-26.04
+    # PyPI trusts this file's name and this environment.
     environment: pypi
     permissions:
       id-token: write
     steps:
+      # The package takes its version from the tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/v${{ inputs.version }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # A cache would carry what another run wrote into the published package.
+          enable-cache: false
       - run: uv build
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
