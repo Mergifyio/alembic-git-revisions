@@ -1604,3 +1604,100 @@ def test_concurrent_branches_keep_one_head_when_the_hybrid_merges_second(
     }
     full.update(chain)
     assert _walk_chain(full) == ["aaaa", "bbbb", "dddd", "cccc"]
+
+
+def test_a_run_of_hybrids_extends_the_dynamic_chain(tmp_path: pathlib.Path) -> None:
+    """A static file may hardcode a hybrid rather than a dynamic revision.
+
+    One branch adds ``cccc`` from git, then ``dddd`` hardcoded onto it and
+    ``eeee`` hardcoded onto ``dddd``.  ``eeee`` points at no dynamic
+    revision itself, yet it continues the dynamic chain just as ``dddd``
+    does: the next dynamic revision must follow ``eeee``, and the static
+    chain must keep its single head ``bbbb``.
+    """
+    versions_dir = tmp_path / "versions"
+    versions_dir.mkdir()
+
+    (versions_dir / "aaaa_root.py").write_text(
+        'revision = "aaaa"\ndown_revision = None\n',
+    )
+    (versions_dir / "bbbb_second.py").write_text(
+        'revision = "bbbb"\ndown_revision = "aaaa"\n',
+    )
+    for revision, name in (("cccc", "dynamic"), ("ffff", "dynamic2")):
+        (versions_dir / f"{revision}_{name}.py").write_text(
+            "from alembic_git_revisions import get_down_revision\n"
+            f'revision = "{revision}"\n'
+            "down_revision = get_down_revision(revision)\n",
+        )
+    (versions_dir / "dddd_manual.py").write_text(
+        'revision = "dddd"\ndown_revision = "cccc"\n',
+    )
+    (versions_dir / "eeee_manual2.py").write_text(
+        'revision = "eeee"\ndown_revision = "dddd"\n',
+    )
+
+    git_order = [
+        "aaaa_root.py",
+        "bbbb_second.py",
+        "cccc_dynamic.py",
+        "dddd_manual.py",
+        "eeee_manual2.py",
+        "ffff_dynamic2.py",
+    ]
+
+    with mock.patch.object(
+        _chain,
+        "_get_git_commit_order",
+        return_value=git_order,
+    ):
+        chain = _chain._build_chain_from_git(versions_dir)
+        files = _chain._parse_migration_files(versions_dir, git_order)
+
+    assert chain == {"cccc": "bbbb", "ffff": "eeee"}
+
+    full: dict[str, str | None] = {
+        f.revision: (f.static_down_revisions[0] if f.static_down_revisions else None)
+        for f in files
+        if not f.is_dynamic
+    }
+    full.update(chain)
+    assert _walk_chain(full) == ["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff"]
+
+
+def test_a_run_of_hybrids_added_in_one_commit_sorts_by_its_parents(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A run of hybrids sorts by the parents it hardcodes, not by filename.
+
+    ``bbbb`` hardcodes ``cccc``, which hardcodes the dynamic ``aaaa``.  They
+    are not committed yet, so git gives them no order and their filenames
+    would put ``bbbb`` first.  The next dynamic revision must still follow
+    the end of the run, ``bbbb``.
+    """
+    versions_dir = tmp_path / "versions"
+    versions_dir.mkdir()
+
+    for revision, name in (("aaaa", "dynamic"), ("dddd", "dynamic2")):
+        (versions_dir / f"{revision}_{name}.py").write_text(
+            "from alembic_git_revisions import get_down_revision\n"
+            f'revision = "{revision}"\n'
+            "down_revision = get_down_revision(revision)\n",
+        )
+    (versions_dir / "cccc_first.py").write_text(
+        'revision = "cccc"\ndown_revision = "aaaa"\n',
+    )
+    (versions_dir / "bbbb_second.py").write_text(
+        'revision = "bbbb"\ndown_revision = "cccc"\n',
+    )
+
+    git_order = ["aaaa_dynamic.py"]
+
+    with mock.patch.object(
+        _chain,
+        "_get_git_commit_order",
+        return_value=git_order,
+    ):
+        chain = _chain._build_chain_from_git(versions_dir)
+
+    assert chain == {"dddd": "bbbb"}

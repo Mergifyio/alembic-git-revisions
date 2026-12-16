@@ -367,21 +367,61 @@ def _parse_migration_files(
     ]
 
 
+def _hybrid_parents(files: list[MigrationFile]) -> dict[str, str]:
+    """Map each hybrid to the revision it continues the dynamic chain from.
+
+    A hybrid is a static file that hardcodes a dynamic revision, or another
+    hybrid.  A run of static files each hardcoded onto the one before, the
+    first onto a dynamic revision, extends the dynamic chain as a whole:
+    every file in it is a hybrid, not only the first.  Where a file
+    hardcodes several parents (a merge migration), the first that is
+    dynamic or a hybrid is the one it continues from.
+    """
+    dynamic = {f.revision for f in files if f.is_dynamic}
+    static = [f for f in files if not f.is_dynamic]
+    hybrids: set[str] = set()
+    while True:
+        joined = {
+            f.revision
+            for f in static
+            if f.revision not in hybrids
+            and any(
+                parent in dynamic or parent in hybrids
+                for parent in f.static_down_revisions
+            )
+        }
+        if not joined:
+            break
+        hybrids |= joined
+    return {
+        f.revision: next(
+            parent
+            for parent in f.static_down_revisions
+            if parent in dynamic or parent in hybrids
+        )
+        for f in static
+        if f.revision in hybrids
+    }
+
+
 def _find_static_head(files: list[MigrationFile]) -> str | None:
     """Find the single head of the purely-static migration chain.
 
     Only considers static files whose parents stay within the static set.
-    Hybrid files (static files pointing to a dynamic revision) are
-    excluded — they extend the dynamic chain, not the static one.  Merge
-    migrations (more than one parent) are handled: every parent is treated
-    as consumed, so the branches they join do not look like extra heads.
+    Hybrid files (static files that continue the dynamic chain, see
+    :func:`_hybrid_parents`) are excluded — they extend the dynamic chain,
+    not the static one.  Merge migrations (more than one parent) are
+    handled: every parent is treated as consumed, so the branches they
+    join do not look like extra heads.
     """
     static_revisions = {f.revision for f in files if not f.is_dynamic}
+    hybrids = _hybrid_parents(files)
 
     pure_static = {
         f.revision
         for f in files
         if not f.is_dynamic
+        and f.revision not in hybrids
         and all(parent in static_revisions for parent in f.static_down_revisions)
     }
     consumed = {
@@ -402,54 +442,43 @@ def _build_dynamic_chain(
     """Build ``{revision: down_revision}`` for dynamic migrations.
 
     Dynamic files are sorted by ``(git_sequence, filename)`` and chained
-    linearly after *static_head*.  Hybrid files (static files whose
-    ``down_revision`` points to a dynamic revision) are placed
-    immediately after their target so that dynamic migrations added by
-    concurrent branches chain after the hybrid, not to the same target
-    (which would create a fork / multiple heads).
+    linearly after *static_head*.  Hybrid files (static files that continue
+    the dynamic chain, see :func:`_hybrid_parents`) are placed immediately
+    after the dynamic revision their run starts from, in the order of the
+    run, so that dynamic migrations added by concurrent branches chain
+    after the last hybrid, not to the same target (which would create a
+    fork / multiple heads).
 
     Hybrids don't get entries in the returned dict since they already
     have a hardcoded ``down_revision``.
     """
-    dynamic_revisions = {f.revision for f in files if f.is_dynamic}
+    hybrid_parents = _hybrid_parents(files)
+    seq_by_rev = {f.revision: f.git_sequence for f in files if f.is_dynamic}
 
-    def _dynamic_parent(f: MigrationFile) -> str | None:
-        """The dynamic revision a hybrid static file points to, if any."""
-        if f.is_dynamic:
-            return None
-        return next(
-            (
-                parent
-                for parent in f.static_down_revisions
-                if parent in dynamic_revisions
-            ),
-            None,
-        )
-
-    dynamic_participants: list[MigrationFile] = [
-        f for f in files if f.is_dynamic or _dynamic_parent(f) is not None
-    ]
-
-    # O(1) lookup for each participant's git_sequence by revision.
-    seq_by_rev = {f.revision: f.git_sequence for f in dynamic_participants}
-
-    # Map each hybrid's target revision to that target's git_sequence so
-    # the hybrid sorts right after its target (not at its own commit time).
-    target_seq: dict[str, int] = {}
-    for f in dynamic_participants:
-        target = _dynamic_parent(f)
-        if target is not None:
-            target_seq[target] = seq_by_rev.get(target, f.git_sequence)
+    def _anchor(revision: str) -> tuple[int, int]:
+        """The git_sequence of the dynamic revision a hybrid's run starts
+        from, and the hybrid's distance from it along the run."""
+        depth = 0
+        # A run of hybrids is acyclic in any chain Alembic accepts; the
+        # bound only keeps a cyclic authoring error from looping here.
+        while revision in hybrid_parents and depth <= len(hybrid_parents):
+            revision = hybrid_parents[revision]
+            depth += 1
+        return seq_by_rev.get(revision, 0), depth
 
     def _sort_key(f: MigrationFile) -> tuple[int, int, str]:
-        target = _dynamic_parent(f)
-        if target is not None:
-            # Place hybrid right after its target (the 1 ensures it
-            # sorts after the target itself at the same git_sequence).
-            return (target_seq[target], 1, f.filename)
+        if f.revision in hybrid_parents:
+            # Place the hybrid after its run's dynamic revision and after
+            # the hybrids before it in the run (depth 0 is the dynamic
+            # revision itself, at the same git_sequence).
+            sequence, depth = _anchor(f.revision)
+            return (sequence, depth, f.filename)
         return (f.git_sequence, 0, f.filename)
 
-    dynamic_participants.sort(key=_sort_key)
+    dynamic_participants = sorted(
+        (f for f in files if f.is_dynamic or f.revision in hybrid_parents),
+        key=_sort_key,
+    )
 
     chain: dict[str, str] = {}
     prev_revision = static_head
