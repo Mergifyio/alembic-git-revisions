@@ -2,6 +2,10 @@ extends: .github
 shared:
   check_runs: &CheckRuns
     - check-success=all-greens
+  # The release workflow publishes to PyPI.
+  needs_review_cond: &NeedsReviewCond
+    - -author = dependabot[bot]
+    - files = .github/workflows/release.yaml
 
 queue_rules:
   - name: default
@@ -17,14 +21,13 @@ queue_rules:
 pull_request_rules:
   - name: request review
     conditions:
-      - -author=dependabot[bot]
-      - -author=mergify-ci-bot
       - -merged
       - -closed
       - and: *CheckRuns
-      - "#approved-reviews-by=0"
       - "#changes-requested-reviews-by=0"
       - "review-requested!=@devs"
+      - or: *NeedsReviewCond
+      - -approved-reviews-by = @devs
     actions:
       request_reviews:
         teams:
@@ -37,12 +40,12 @@ merge_protections:
       - and: *CheckRuns
 
   - name: 👀 Review Requirements
-    if: []
+    # In `if`, read off each pull request: a success condition reads `files` across a whole batch.
+    if:
+      - or: *NeedsReviewCond
     success_conditions:
-      - or:
-          - "#approved-reviews-by>=1"
-          - author = dependabot[bot]
-          - author = mergify-ci-bot
+      # `#approved-reviews-by` would count a bot's approval too.
+      - approved-reviews-by = @devs
 
 merge_queue:
   max_parallel_checks: 5
