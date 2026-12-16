@@ -497,6 +497,8 @@ def build_chain(versions_dir: pathlib.Path) -> dict[str, str]:
 
     The result is cached per *versions_dir*.  Use
     ``build_chain.cache_clear()`` to reset (e.g. in tests).
+    :func:`get_down_revision` resets it itself, once, when asked for a
+    revision the cached chain does not hold.
     """
     chain_file = versions_dir.parent / CHAIN_FILENAME
     if chain_file.exists():
@@ -520,11 +522,20 @@ def get_down_revision(
     If *versions_dir* is not provided, it is auto-discovered from the
     calling migration file's location (the file must live in the versions
     directory).
+
+    A revision missing from the cached chain makes it build the chain
+    again once before refusing it: ``alembic revision`` loads every
+    existing migration, which builds and caches the chain, then writes the
+    new migration and loads it in the same process, so the cached chain
+    predates the new file.
     """
     if versions_dir is None:
         versions_dir = _discover_versions_dir()
 
     chain = build_chain(versions_dir)
+    if revision not in chain:
+        build_chain.cache_clear()
+        chain = build_chain(versions_dir)
     try:
         return chain[revision]
     except KeyError:
