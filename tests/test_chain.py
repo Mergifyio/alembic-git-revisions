@@ -1604,3 +1604,134 @@ def test_concurrent_branches_keep_one_head_when_the_hybrid_merges_second(
     }
     full.update(chain)
     assert _walk_chain(full) == ["aaaa", "bbbb", "dddd", "cccc"]
+
+
+_DYNAMIC = (
+    "from alembic_git_revisions import get_down_revision\n"
+    'revision = "{revision}"\n'
+    "down_revision = get_down_revision(revision)\n"
+)
+
+
+def _versions_with_a_new_migration(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A versions directory whose chain file was written before ``cccc``."""
+    versions_dir = tmp_path / "versions"
+    versions_dir.mkdir()
+    (versions_dir / "aaaa_root.py").write_text(
+        'revision = "aaaa"\ndown_revision = None\n',
+    )
+    (versions_dir / "bbbb_one.py").write_text(_DYNAMIC.format(revision="bbbb"))
+    (tmp_path / "revision_chain.json").write_text(json.dumps({"bbbb": "aaaa"}))
+    (versions_dir / "cccc_two.py").write_text(_DYNAMIC.format(revision="cccc"))
+    return versions_dir
+
+
+def test_a_chain_file_that_misses_a_migration_gives_way_to_git(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A chain file written before a migration was added is out of date.
+
+    Serving it would leave the new migration without a parent, or chain
+    it beside a revision the file does give a parent, so git answers
+    instead and the stale file is reported.
+    """
+    versions_dir = _versions_with_a_new_migration(tmp_path)
+
+    _chain.build_chain.cache_clear()
+    try:
+        with (
+            mock.patch.object(
+                _chain,
+                "_get_git_commit_order",
+                return_value=["aaaa_root.py", "bbbb_one.py", "cccc_two.py"],
+            ),
+            pytest.warns(UserWarning, match=r"cccc_two\.py"),
+        ):
+            chain = _chain.build_chain(versions_dir)
+    finally:
+        _chain.build_chain.cache_clear()
+
+    assert chain == {"bbbb": "aaaa", "cccc": "bbbb"}
+
+
+def test_a_chain_file_that_misses_a_migration_without_git_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With no git to fall back on, an out-of-date chain file is an error
+    that names the migration it misses and how to regenerate it."""
+    versions_dir = _versions_with_a_new_migration(tmp_path)
+
+    _chain.build_chain.cache_clear()
+    try:
+        with (
+            mock.patch.object(_chain, "_get_git_commit_order", return_value=None),
+            pytest.raises(RuntimeError, match=r"cccc_two\.py.*alembic-git-revisions"),
+        ):
+            _chain.build_chain(versions_dir)
+    finally:
+        _chain.build_chain.cache_clear()
+
+
+def test_a_chain_file_that_covers_every_migration_is_used_without_git(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A chain file that gives every dynamic migration a parent is served
+    as it stands, and git is not read.  The first dynamic migration needs
+    no entry when no static chain comes before it."""
+    versions_dir = tmp_path / "versions"
+    versions_dir.mkdir()
+    (versions_dir / "aaaa_first.py").write_text(_DYNAMIC.format(revision="aaaa"))
+    (versions_dir / "bbbb_second.py").write_text(_DYNAMIC.format(revision="bbbb"))
+    (tmp_path / "revision_chain.json").write_text(json.dumps({"bbbb": "aaaa"}))
+
+    _chain.build_chain.cache_clear()
+    try:
+        with mock.patch.object(_chain, "_get_git_commit_order") as git_order:
+            chain = _chain.build_chain(versions_dir)
+    finally:
+        _chain.build_chain.cache_clear()
+
+    assert chain == {"bbbb": "aaaa"}
+    git_order.assert_not_called()
+
+
+def test_a_chain_file_written_before_a_hybrid_gives_way_to_git(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A hybrid added after the chain file was written forks the file's
+    chain: ``dddd`` hardcodes ``bbbb``, which the file already chains
+    ``cccc`` after.  Git places the hybrid before ``cccc`` instead."""
+    versions_dir = tmp_path / "versions"
+    versions_dir.mkdir()
+    (versions_dir / "aaaa_root.py").write_text(
+        'revision = "aaaa"\ndown_revision = None\n',
+    )
+    (versions_dir / "bbbb_one.py").write_text(_DYNAMIC.format(revision="bbbb"))
+    (versions_dir / "cccc_two.py").write_text(_DYNAMIC.format(revision="cccc"))
+    (tmp_path / "revision_chain.json").write_text(
+        json.dumps({"bbbb": "aaaa", "cccc": "bbbb"}),
+    )
+    (versions_dir / "dddd_manual.py").write_text(
+        'revision = "dddd"\ndown_revision = "bbbb"\n',
+    )
+
+    _chain.build_chain.cache_clear()
+    try:
+        with (
+            mock.patch.object(
+                _chain,
+                "_get_git_commit_order",
+                return_value=[
+                    "aaaa_root.py",
+                    "bbbb_one.py",
+                    "dddd_manual.py",
+                    "cccc_two.py",
+                ],
+            ),
+            pytest.warns(UserWarning, match=r"dddd_manual\.py"),
+        ):
+            chain = _chain.build_chain(versions_dir)
+    finally:
+        _chain.build_chain.cache_clear()
+
+    assert chain == {"bbbb": "aaaa", "cccc": "dddd"}
