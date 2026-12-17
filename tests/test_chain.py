@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 
+import alembic_git_revisions
 from alembic_git_revisions import _chain
 
 
@@ -1604,3 +1605,93 @@ def test_concurrent_branches_keep_one_head_when_the_hybrid_merges_second(
     }
     full.update(chain)
     assert _walk_chain(full) == ["aaaa", "bbbb", "dddd", "cccc"]
+
+
+_USAGE_ERROR = 2
+
+
+def _cli_exit_code(argv: list[str], git_order: list[str] | None) -> object:
+    """Run the CLI with *argv* and the given git order, expecting it to
+    exit, and return its exit code."""
+    with (
+        mock.patch.object(_chain, "_get_git_commit_order", return_value=git_order),
+        mock.patch.object(sys, "argv", ["alembic-git-revisions", *argv]),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        alembic_git_revisions._cli()
+    return excinfo.value.code
+
+
+def _versions(tmp_path: pathlib.Path) -> pathlib.Path:
+    versions_dir = tmp_path / "versions"
+    versions_dir.mkdir()
+    (versions_dir / "aaaa_root.py").write_text(
+        'revision = "aaaa"\ndown_revision = None\n',
+    )
+    (versions_dir / "bbbb_dynamic.py").write_text(
+        "from alembic_git_revisions import get_down_revision\n"
+        'revision = "bbbb"\n'
+        "down_revision = get_down_revision(revision)\n",
+    )
+    return versions_dir
+
+
+def test_cli_writes_the_chain_file(tmp_path: pathlib.Path) -> None:
+    """The positional form writes revision_chain.json, as it always has."""
+    versions_dir = _versions(tmp_path)
+
+    with (
+        mock.patch.object(
+            _chain,
+            "_get_git_commit_order",
+            return_value=["aaaa_root.py", "bbbb_dynamic.py"],
+        ),
+        mock.patch.object(sys, "argv", ["alembic-git-revisions", str(versions_dir)]),
+    ):
+        alembic_git_revisions._cli()
+
+    chain_file = tmp_path / _chain.CHAIN_FILENAME
+    assert json.loads(chain_file.read_text()) == {"bbbb": "aaaa"}
+
+
+def test_cli_reports_a_shallow_clone_without_a_traceback(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No git history (a shallow clone, or no git at all) is an error in the
+    environment, reported as one line naming the fix, not a traceback."""
+    versions_dir = _versions(tmp_path)
+
+    assert _cli_exit_code([str(versions_dir)], None) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith("alembic-git-revisions: error: ")
+    assert "fetch-depth: 0" in err
+    assert "Traceback" not in err
+    assert not (tmp_path / _chain.CHAIN_FILENAME).exists()
+
+
+def test_cli_refuses_a_versions_directory_that_does_not_exist(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A mistyped path is a usage error naming the path.  It used to write
+    an empty chain file beside the path and exit 0."""
+    code = _cli_exit_code([str(tmp_path / "versoins")], ["aaaa_root.py"])
+
+    assert code == _USAGE_ERROR
+    assert "versoins" in capsys.readouterr().err
+    assert not (tmp_path / _chain.CHAIN_FILENAME).exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [pytest.param([], id="none"), pytest.param(["a", "b"], id="two")],
+)
+def test_cli_refuses_a_wrong_number_of_arguments(
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    """Anything but one versions directory prints the usage."""
+    assert _cli_exit_code(argv, []) == _USAGE_ERROR
+    assert "usage: alembic-git-revisions" in capsys.readouterr().err
