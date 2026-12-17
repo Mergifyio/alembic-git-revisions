@@ -1,0 +1,6 @@
+Revision history for #73:
+
+rev 2 (content) 2026-12-16 19:35 UTC
+rev 1 (initial) 2026-12-16 19:35 UTC
+
+<!-- mergify-revision-data: {"schema_version":1,"pull_number":73,"entries":[{"number":1,"change_type":"initial","old_sha":null,"new_sha":"610d9344e85cc5706cbae69dfdbe5604c3a726e7","timestamp_iso":"2026-12-16T19:35:48Z","reason":"","replay_sha":null,"compare_url":null},{"number":2,"change_type":"content","old_sha":"610d9344e85cc5706cbae69dfdbe5604c3a726e7","new_sha":"fdd9156ab1d972704f99b83b3648d8aa1232924a","timestamp_iso":"2026-12-16T19:35:48Z","reason":"","replay_sha":null,"compare_url":"https://github.com/Mergifyio/alembic-git-revisions/compare/610d9344e85cc5706cbae69dfdbe5604c3a726e7...fdd9156ab1d972704f99b83b3648d8aa1232924a"}]} -->
