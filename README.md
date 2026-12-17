@@ -75,7 +75,7 @@ alembic-git-revisions /path/to/alembic/versions
 python -m alembic_git_revisions /path/to/alembic/versions
 ```
 
-This writes `revision_chain.json` next to the `versions/` directory. The library uses this file automatically when it exists, falling back to git when it doesn't.
+This writes `revision_chain.json` next to the `versions/` directory. The library uses this file automatically when it exists, falling back to git when it doesn't. A file written before a migration was added does not chain it: it gives a new dynamic migration no parent, or chains past the revision a new hybrid hardcodes. The library then reads git instead and warns, or raises `RuntimeError` when there is no git history to read.
 
 **Important:** The git clone must have full history (`git clone` or `actions/checkout` with `fetch-depth: 0`). Shallow clones produce incorrect ordering.
 

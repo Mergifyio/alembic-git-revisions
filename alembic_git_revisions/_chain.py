@@ -8,6 +8,7 @@ import json
 import pathlib
 import re
 import subprocess
+import warnings
 
 _REVISION_FROM_FILENAME_RE = re.compile(r"^([a-f0-9]+)_")
 
@@ -484,6 +485,31 @@ def _load_chain_from_file(chain_file: pathlib.Path) -> dict[str, str]:
         return json.load(f)  # type: ignore[no-any-return]
 
 
+def _unchained(chain: dict[str, str], versions_dir: pathlib.Path) -> list[str]:
+    """Return the migrations in *versions_dir* that *chain* leaves out, by
+    filename: those added after it was written.
+
+    A chain built from git gives every dynamic migration a parent, except
+    the first one when no static chain comes before it, so with no static
+    head a single dynamic migration may lack an entry.  It also never
+    chains a dynamic migration after a revision a static file hardcodes as
+    its parent, which would give that revision two children.  A dynamic
+    migration missing beyond that, or a static file hardcoding a revision
+    the chain already follows, was added after the chain was written.
+    """
+    files = _parse_migration_files(versions_dir, [])
+    missing = [f.filename for f in files if f.is_dynamic and f.revision not in chain]
+    if len(missing) == 1 and _find_static_head(files) is None:
+        missing = []
+    followed = set(chain.values())
+    forked = [
+        f.filename
+        for f in files
+        if not f.is_dynamic and followed.intersection(f.static_down_revisions)
+    ]
+    return sorted(missing + forked)
+
+
 @functools.cache
 def build_chain(versions_dir: pathlib.Path) -> dict[str, str]:
     """Build the revision chain for *versions_dir*.
@@ -492,15 +518,39 @@ def build_chain(versions_dir: pathlib.Path) -> dict[str, str]:
     versions directory) over git.  The JSON file is the preferred source
     because git requires full history (shallow clones produce incorrect
     results).  The file is generated in CI and Docker builds from a full
-    clone, so it is always correct when present.  In local development
-    the file is typically absent so git is used.
+    clone.  In local development the file is typically absent so git is
+    used.
+
+    A file that leaves out a migration in *versions_dir* (see
+    :func:`_unchained`) was written before that migration was added, so
+    it is not served: git is read instead, with a warning, and without git
+    it is an error.
 
     The result is cached per *versions_dir*.  Use
     ``build_chain.cache_clear()`` to reset (e.g. in tests).
     """
     chain_file = versions_dir.parent / CHAIN_FILENAME
     if chain_file.exists():
-        return _load_chain_from_file(chain_file)
+        from_file = _load_chain_from_file(chain_file)
+        unchained = _unchained(from_file, versions_dir)
+        if not unchained:
+            return from_file
+        from_git = _build_chain_from_git(versions_dir)
+        regenerate = f"Run: alembic-git-revisions {versions_dir}"
+        if from_git is None:
+            msg = (
+                f"{chain_file} is out of date: it does not chain "
+                f"{', '.join(unchained)}, and there is no git history to "
+                f"read instead. {regenerate}"
+            )
+            raise RuntimeError(msg)
+        warnings.warn(
+            f"{chain_file} is out of date: it does not chain "
+            f"{', '.join(unchained)}. Using git history instead. "
+            f"{regenerate}, or delete the file.",
+            stacklevel=2,
+        )
+        return from_git
     chain = _build_chain_from_git(versions_dir)
     if chain is not None:
         return chain
