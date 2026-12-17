@@ -1604,3 +1604,68 @@ def test_concurrent_branches_keep_one_head_when_the_hybrid_merges_second(
     }
     full.update(chain)
     assert _walk_chain(full) == ["aaaa", "bbbb", "dddd", "cccc"]
+
+
+def test_a_migration_written_after_the_chain_was_built_finds_its_parent(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``alembic revision`` builds the chain before the new file exists.
+
+    It loads every existing migration, which builds and caches the chain,
+    then writes the new migration and loads it in the same process.  The
+    new revision must still find its parent rather than miss the cached
+    chain.
+    """
+    versions_dir = tmp_path / "versions"
+    versions_dir.mkdir()
+
+    (versions_dir / "aaaa_root.py").write_text(
+        'revision = "aaaa"\ndown_revision = None\n',
+    )
+    dynamic = (
+        "from alembic_git_revisions import get_down_revision\n"
+        'revision = "{revision}"\n'
+        "down_revision = get_down_revision(revision)\n"
+    )
+    (versions_dir / "bbbb_existing.py").write_text(dynamic.format(revision="bbbb"))
+
+    _chain.build_chain.cache_clear()
+    try:
+        with mock.patch.object(
+            _chain,
+            "_get_git_commit_order",
+            return_value=["aaaa_root.py", "bbbb_existing.py"],
+        ):
+            assert _chain.get_down_revision("bbbb", versions_dir) == "aaaa"
+
+            (versions_dir / "cccc_new.py").write_text(dynamic.format(revision="cccc"))
+
+            assert _chain.get_down_revision("cccc", versions_dir) == "bbbb"
+    finally:
+        _chain.build_chain.cache_clear()
+
+
+def test_a_revision_missing_after_rebuilding_the_chain_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A revision the chain still lacks once rebuilt is an error, and the
+    chain is rebuilt only once for it."""
+    versions_dir = tmp_path / "versions"
+    versions_dir.mkdir()
+    (versions_dir / "aaaa_root.py").write_text(
+        'revision = "aaaa"\ndown_revision = None\n',
+    )
+
+    _chain.build_chain.cache_clear()
+    try:
+        with mock.patch.object(
+            _chain,
+            "_get_git_commit_order",
+            return_value=["aaaa_root.py"],
+        ) as git_order:
+            with pytest.raises(ValueError, match="not found in migration chain"):
+                _chain.get_down_revision("xxxx", versions_dir)
+            # Built once, then once more for the miss, and no more.
+            assert git_order.call_args_list == [mock.call(versions_dir)] * 2
+    finally:
+        _chain.build_chain.cache_clear()
