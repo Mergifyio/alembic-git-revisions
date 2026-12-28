@@ -545,7 +545,8 @@ def generate_chain_file(versions_dir: pathlib.Path) -> None:
     if chain is None:
         msg = (
             "Cannot generate chain file: "
-            "git is not available or this is a shallow clone."
+            "git is not available or this is a shallow clone. "
+            "Clone with full history (with actions/checkout, fetch-depth: 0)."
         )
         raise RuntimeError(msg)
     chain_file = versions_dir.parent / CHAIN_FILENAME

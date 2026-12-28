@@ -17,6 +17,7 @@ Generate a chain file for environments without git (Docker, CI)::
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import sys
 
@@ -42,11 +43,29 @@ from alembic_git_revisions._chain import (
 
 def _cli() -> None:
     """CLI entry point: generate revision_chain.json."""
-    if len(sys.argv) != 2:  # noqa: PLR2004
-        print(  # noqa: T201
-            f"Usage: {sys.argv[0]} <versions-directory>",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        prog="alembic-git-revisions",
+        description=(
+            "Write revision_chain.json beside the versions directory, from git "
+            "history, for environments without git (Docker images, CI)."
+        ),
+    )
+    parser.add_argument(
+        "versions_dir",
+        metavar="versions-directory",
+        type=pathlib.Path,
+        help="the Alembic versions directory",
+    )
+    args = parser.parse_args()
 
-    generate_chain_file(pathlib.Path(sys.argv[1]))
+    if not args.versions_dir.is_dir():
+        parser.error(f"{args.versions_dir} is not a directory")
+
+    # A missing git or a shallow clone is a problem with the environment,
+    # and an unwritable directory an ordinary user error: report them as a
+    # message rather than a traceback.
+    try:
+        generate_chain_file(args.versions_dir)
+    except (RuntimeError, OSError) as exc:
+        print(f"{parser.prog}: error: {exc}", file=sys.stderr)  # noqa: T201
+        sys.exit(1)
